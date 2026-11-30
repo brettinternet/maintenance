@@ -362,8 +362,7 @@ def finalize(matrix_argument: str | None = None, repo_root: str | Path = ".") ->
     repository = _repository_identifier(_matrix_string(matrix, "repository"))
     author_name = _matrix_string(matrix, "commit_author_name")
     author_email = _matrix_string(matrix, "commit_author_email")
-    model = _matrix_string(matrix, "model")
-    del model  # Model selection is consumed by the preceding Copilot step.
+    _matrix_string(matrix, "model")  # Model selection is consumed by the preceding Copilot step.
     checks = _matrix_checks(matrix)
     base_branch = matrix.get("base_branch")
     if base_branch is not None and (not isinstance(base_branch, str) or not base_branch):
