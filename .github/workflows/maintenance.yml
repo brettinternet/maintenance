@@ -136,7 +136,6 @@ jobs:
           MAINTENANCE_INSTRUCTIONS: ${{ matrix.instructions || '' }}
           MAINTENANCE_RECENT_PRS_PROMPT: ${{ matrix.recent_prs_prompt || '' }}
           MAINTENANCE_CHECKS_PROMPT: ${{ matrix.checks_prompt }}
-          MAINTENANCE_PR_METADATA_PATH: ${{ runner.temp }}/maintenance-pr.json
         working-directory: target
         run: |
           MAINTENANCE_COPILOT_NODE="$(mise -C "$GITHUB_WORKSPACE/orchestrator" which node)" \
@@ -148,7 +147,6 @@ jobs:
           MAINTENANCE_BASE_SHA: ${{ steps.target-base.outputs.sha }}
           MAINTENANCE_BASE_BRANCH: ${{ steps.target-base.outputs.branch }}
           MAINTENANCE_MATRIX_JSON: ${{ toJSON(matrix) }}
-          MAINTENANCE_PR_METADATA_PATH: ${{ runner.temp }}/maintenance-pr.json
         run: |
           "$GITHUB_WORKSPACE/orchestrator/.venv/bin/maintenance" prepare \
             --repo-root "$GITHUB_WORKSPACE/target" \

@@ -42,5 +42,6 @@ the pull request metadata JSON file specified below with exactly this structure:
 The title must be a non-empty single-line string of at most 72 characters. The
 description must be non-empty, at most 1,000 characters (short multi-line
 markdown is allowed), and explain what changed, why it is useful, and how it
-was verified. Do not commit or stage the metadata file, and do not modify files
-under `.git/`. The wrapper will run the configured checks after you finish.
+was verified. Do not commit or stage the metadata file, and do not modify other
+files under `.git/`. The wrapper will run the configured checks after you
+finish.
