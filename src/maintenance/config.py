@@ -49,6 +49,7 @@ class RepositoryConfig:
     base_branch: str | None
     instructions: str | None
     checks: tuple[tuple[str, ...], ...]
+    mise_tools: tuple[str, ...] | None
     draft_pr: bool
     runs_on: str
 
@@ -71,6 +72,7 @@ class RepositoryConfig:
             "instructions": self.instructions,
             "checks": [list(command) for command in self.checks],
             "checks_prompt": "\n".join(f"- `{shlex.join(command)}`" for command in self.checks),
+            "mise_tools": list(self.mise_tools) if self.mise_tools is not None else None,
             "draft_pr": self.draft_pr,
             "runs_on": self.runs_on,
             "dry_run": dry_run,
@@ -235,9 +237,34 @@ def _checks(value: Any, location: str) -> tuple[tuple[str, ...], ...]:
     return tuple(resolved)
 
 
+def _mise_tools(value: Any, location: str) -> tuple[str, ...] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ConfigError(f"{location} must be a list of mise tool specs or null")
+    resolved: list[str] = []
+    for index, entry in enumerate(value):
+        entry_location = f"{location}[{index}]"
+        tool = _string(entry, entry_location)
+        if tool.startswith("-") or any(character.isspace() for character in tool):
+            raise ConfigError(f"{entry_location} is not a valid mise tool spec")
+        resolved.append(tool)
+    return tuple(resolved)
+
+
 def _options(value: Any, location: str, inherited: Mapping[str, Any]) -> dict[str, Any]:
     options = _mapping(value, location)
-    allowed = {"enabled", "model", "commit_author", "base_branch", "instructions", "checks", "draft_pr", "runs_on"}
+    allowed = {
+        "enabled",
+        "model",
+        "commit_author",
+        "base_branch",
+        "instructions",
+        "checks",
+        "mise_tools",
+        "draft_pr",
+        "runs_on",
+    }
     _check_keys(options, allowed, location)
     resolved = {
         "enabled": inherited["enabled"],
@@ -246,6 +273,7 @@ def _options(value: Any, location: str, inherited: Mapping[str, Any]) -> dict[st
         "base_branch": inherited["base_branch"],
         "instructions": inherited["instructions"],
         "checks": inherited["checks"],
+        "mise_tools": inherited["mise_tools"],
         "draft_pr": inherited["draft_pr"],
         "runs_on": inherited["runs_on"],
     }
@@ -267,6 +295,8 @@ def _options(value: Any, location: str, inherited: Mapping[str, Any]) -> dict[st
         resolved["instructions"] = _instructions(options["instructions"], f"{location}.instructions")
     if "checks" in options:
         resolved["checks"] = _checks(options["checks"], f"{location}.checks")
+    if "mise_tools" in options:
+        resolved["mise_tools"] = _mise_tools(options["mise_tools"], f"{location}.mise_tools")
     if "draft_pr" in options:
         if not isinstance(options["draft_pr"], bool):
             raise ConfigError(f"{location}.draft_pr must be a boolean")
@@ -287,6 +317,7 @@ def _repository_config(owner: str, name: str, options: Mapping[str, Any]) -> Rep
         base_branch=options["base_branch"],
         instructions=options["instructions"],
         checks=options["checks"],
+        mise_tools=options["mise_tools"],
         draft_pr=options["draft_pr"],
         runs_on=options["runs_on"],
     )
@@ -302,6 +333,7 @@ _BUILTIN_DEFAULTS: dict[str, Any] = {
     "base_branch": None,
     "instructions": None,
     "checks": tuple(),
+    "mise_tools": None,
     "draft_pr": True,
     "runs_on": "ubuntu-latest",
 }
@@ -328,7 +360,19 @@ def _parse_document(document: Any, source: str) -> MaintenanceConfig:
         repository = _mapping(raw_repository, location)
         _check_keys(
             repository,
-            {"owner", "name", "enabled", "model", "commit_author", "base_branch", "instructions", "checks", "draft_pr", "runs_on"},
+            {
+                "owner",
+                "name",
+                "enabled",
+                "model",
+                "commit_author",
+                "base_branch",
+                "instructions",
+                "checks",
+                "mise_tools",
+                "draft_pr",
+                "runs_on",
+            },
             location,
             {"owner", "name"},
         )

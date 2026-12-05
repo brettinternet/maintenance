@@ -27,6 +27,7 @@ jobs:
   plan:
     name: Validate configuration and plan matrix
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       has_targets: ${{ steps.matrix.outputs.has_targets }}
@@ -62,6 +63,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.has_targets == 'true'
     runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 15
     permissions:
       contents: read
       pull-requests: read
@@ -78,7 +80,32 @@ jobs:
           ref: ${{ github.sha }}
           token: ${{ github.token }}
           persist-credentials: false
+          path: orchestrator
+      - name: Install pinned Copilot CLI and runner tools
+        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          working_directory: orchestrator
+          install_args: "python uv bun node npm:@github/copilot gh"
+          env: false
+          export_path: false
+      - name: Install orchestrator dependencies
+        working-directory: orchestrator
+        run: mise exec uv -- uv sync --frozen
+      - name: Skip when an automated maintenance PR is already open
+        id: existing
+        working-directory: orchestrator
+        env:
+          GH_TOKEN: ${{ secrets.MAINTENANCE_GITHUB_TOKEN }}
+          MAINTENANCE_REPOSITORY: ${{ matrix.repository }}
+        run: |
+          if [[ "$(mise exec gh -- .venv/bin/python scripts/check-open-pr.py "$MAINTENANCE_REPOSITORY")" == "true" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "An open maintenance PR already exists; skipping this repository."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Check out target repository
+        if: steps.existing.outputs.skip != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ matrix.repository }}
@@ -89,35 +116,31 @@ jobs:
           path: target
       - name: Record target base revision
         id: target-base
+        if: steps.existing.outputs.skip != 'true'
         working-directory: target
         run: |
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "branch=$(git branch --show-current)" >> "$GITHUB_OUTPUT"
-      - name: Install pinned Copilot CLI and runner tools
-        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
-        with:
-          working_directory: .
-          install_args: "python uv bun node npm:@github/copilot gh actionlint shellcheck task"
-      - name: Install orchestrator dependencies
-        run: uv sync --frozen
-      - name: Skip when an automated maintenance PR is already open
-        id: existing
-        env:
-          GH_TOKEN: ${{ secrets.MAINTENANCE_GITHUB_TOKEN }}
-          MAINTENANCE_REPOSITORY: ${{ matrix.repository }}
-        run: |
-          if [[ "$(python scripts/check-open-pr.py "$MAINTENANCE_REPOSITORY")" == "true" ]]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "An open maintenance PR already exists; skipping this repository."
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
       - name: Install target repository toolchain
         if: steps.existing.outputs.skip != 'true'
+        env:
+          MAINTENANCE_MISE_TOOLS_JSON: ${{ toJSON(matrix.mise_tools) }}
         working-directory: target
         run: |
           mise trust
-          mise install
+          if [[ "$MAINTENANCE_MISE_TOOLS_JSON" == "null" ]]; then
+            mise install
+            mise bin-paths >> "$GITHUB_PATH"
+          else
+            tools=()
+            while IFS= read -r tool; do
+              [[ -n "$tool" ]] && tools+=("$tool")
+            done < <("$GITHUB_WORKSPACE/orchestrator/.venv/bin/python" -c 'import json, os; [print(t) for t in json.loads(os.environ["MAINTENANCE_MISE_TOOLS_JSON"])]')
+            if (( ${#tools[@]} > 0 )); then
+              mise install "${tools[@]}"
+              mise bin-paths "${tools[@]}" >> "$GITHUB_PATH"
+            fi
+          fi
       - name: Ask Copilot for one low-risk maintenance task
         if: steps.existing.outputs.skip != 'true'
         env:
@@ -125,8 +148,12 @@ jobs:
           MAINTENANCE_MODEL: ${{ matrix.model }}
           MAINTENANCE_INSTRUCTIONS: ${{ matrix.instructions || '' }}
           MAINTENANCE_CHECKS_PROMPT: ${{ matrix.checks_prompt }}
+          MAINTENANCE_PR_METADATA_PATH: ${{ runner.temp }}/maintenance-pr.json
         working-directory: target
-        run: ../scripts/run-copilot.sh "$GITHUB_WORKSPACE/prompts/maintenance.md"
+        run: |
+          MAINTENANCE_COPILOT_NODE="$(mise -C "$GITHUB_WORKSPACE/orchestrator" which node)" \
+          MAINTENANCE_COPILOT_BIN="$(mise -C "$GITHUB_WORKSPACE/orchestrator" which copilot)" \
+          "$GITHUB_WORKSPACE/orchestrator/scripts/run-copilot.sh" "$GITHUB_WORKSPACE/orchestrator/prompts/maintenance.md"
       - name: Run safety gates and publish
         if: steps.existing.outputs.skip != 'true'
         env:
@@ -134,4 +161,9 @@ jobs:
           MAINTENANCE_BASE_SHA: ${{ steps.target-base.outputs.sha }}
           MAINTENANCE_BASE_BRANCH: ${{ steps.target-base.outputs.branch }}
           MAINTENANCE_MATRIX_JSON: ${{ toJSON(matrix) }}
-        run: python scripts/finalize-maintenance.py --repo-root target
+          MAINTENANCE_PR_METADATA_PATH: ${{ runner.temp }}/maintenance-pr.json
+        run: |
+          MAINTENANCE_GH_BIN="$(mise -C "$GITHUB_WORKSPACE/orchestrator" which gh)" \
+          "$GITHUB_WORKSPACE/orchestrator/.venv/bin/python" \
+            "$GITHUB_WORKSPACE/orchestrator/scripts/finalize-maintenance.py" \
+            --repo-root "$GITHUB_WORKSPACE/target"

@@ -29,6 +29,7 @@ def test_run_copilot_injects_instructions_and_checks(tmp_path):
             "MAINTENANCE_MODEL": "auto",
             "MAINTENANCE_INSTRUCTIONS": "Prefer accessibility fixes.",
             "MAINTENANCE_CHECKS_PROMPT": "- `bun test`\n- `python -m pytest 'tests with spaces'`",
+            "MAINTENANCE_PR_METADATA_PATH": "/tmp/runner/maintenance-pr.json",
             "PATH": f"{tmp_path}{os.pathsep}{environment['PATH']}",
         }
     )
@@ -47,3 +48,4 @@ def test_run_copilot_injects_instructions_and_checks(tmp_path):
     assert "Prefer accessibility fixes." in prompt
     assert "- `bun test`" in prompt
     assert "- `python -m pytest 'tests with spaces'`" in prompt
+    assert "`/tmp/runner/maintenance-pr.json`" in prompt

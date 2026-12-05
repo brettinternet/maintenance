@@ -52,14 +52,18 @@ def test_forbidden_paths_include_nested_gitmodules_and_sensitive_directories():
     paths = [
         "src/module.py",
         ".github/workflows/ci.yml",
+        ".GitHub/Workflows/release.yml",
         ".github/actions/release/action.yml",
         "vendor/.gitmodules",
+        "nested/.GitModules",
         "docs/workflows-not-actions.md",
     ]
 
     assert forbidden_paths(paths) == [
+        ".GitHub/Workflows/release.yml",
         ".github/actions/release/action.yml",
         ".github/workflows/ci.yml",
+        "nested/.GitModules",
         "vendor/.gitmodules",
     ]
 
@@ -82,12 +86,15 @@ def test_matrix_rejects_control_characters_in_checks():
 def test_configured_checks_do_not_receive_workflow_tokens(monkeypatch):
     monkeypatch.setenv("GH_TOKEN", "maintenance-pat")
     monkeypatch.setenv("GITHUB_TOKEN", "workflow-token")
+    monkeypatch.setenv("VIRTUAL_ENV", "/opt/orchestrator/.venv")
+    monkeypatch.setenv("PATH", f"/opt/orchestrator/.venv/bin{os.pathsep}/usr/bin")
 
     environment = _checks_environment()
 
     assert "GH_TOKEN" not in environment
     assert "GITHUB_TOKEN" not in environment
-    assert environment.get("PATH") == os.environ.get("PATH")
+    assert "VIRTUAL_ENV" not in environment
+    assert environment.get("PATH") == "/usr/bin"
 
 
 @pytest.mark.parametrize(
@@ -116,6 +123,9 @@ def test_push_token_is_passed_outside_command_line(monkeypatch, tmp_path):
     encoded = base64.b64encode(b"x-access-token:secret-token").decode("ascii")
     assert "secret-token" not in rendered_command
     assert encoded not in rendered_command
+    assert "core.hooksPath=/dev/null" in rendered_command
+    assert "core.fsmonitor=false" in rendered_command
+    assert "credential.helper=" in rendered_command
     assert "GH_TOKEN" not in captured["env"]
     assert "GITHUB_TOKEN" not in captured["env"]
     assert captured["env"]["GIT_CONFIG_KEY_0"] == "http.extraheader"
@@ -163,16 +173,18 @@ def test_finalize_stages_commits_pushes_and_creates_pr(monkeypatch, tmp_path):
     monkeypatch.setattr(runner, "_run_checks", lambda checks, cwd: None)
     monkeypatch.setattr(runner, "_maintenance_branch", lambda: "maintenance/test")
     commands = []
+    environments = []
 
     class Result:
         stdout = ""
 
     def fake_checked(command, cwd, *, env=None, capture_output=False):
         commands.append(command)
+        environments.append(env)
         return Result()
 
     def fake_git_bytes(command, cwd):
-        assert command == ["git", "diff", "--cached", "--name-only", "-z"]
+        assert command == runner._git_command("diff", "--cached", "--name-only", "-z")
         return b"src/app.py\0"
 
     pushed = []
@@ -183,10 +195,11 @@ def test_finalize_stages_commits_pushes_and_creates_pr(monkeypatch, tmp_path):
     monkeypatch.setattr(runner, "_create_pr", lambda *args: created.append(args))
 
     assert runner.finalize(_matrix(), tmp_path) == 0
-    assert ["git", "switch", "--create", "maintenance/test"] in commands
-    assert ["git", "add", "--all"] in commands
-    assert ["git", "commit", "-m", "refactor: simplify app startup"] in commands
-    assert pushed == [(["push", "--set-upstream", "origin", "maintenance/test"], "secret-token")]
+    assert runner._git_command("switch", "--create", "maintenance/test") in commands
+    assert runner._git_command("add", "--all") in commands
+    assert runner._git_command("commit", "-m", "refactor: simplify app startup") in commands
+    assert all(env is not None and "GH_TOKEN" not in env for env in environments)
+    assert pushed == [(["push", "https://github.com/acme/service.git", "HEAD:refs/heads/maintenance/test"], "secret-token")]
     assert created[0][1:5] == ("acme/service", "maintenance/test", "main", True)
     assert created[0][-2:] == (
         "refactor: simplify app startup",
@@ -215,3 +228,17 @@ def test_pr_metadata_is_required_for_changed_tree(monkeypatch, tmp_path):
 
     with pytest.raises(RunnerError, match="did not provide pull request metadata"):
         runner.finalize(_matrix(dry_run=True), tmp_path)
+
+
+def test_pr_metadata_supports_external_metadata_path(monkeypatch, tmp_path):
+    external = tmp_path / "external-pr.json"
+    external.write_text(
+        json.dumps({"title": "fix: avoid shadowing", "description": "Keeps metadata out of target .git."}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MAINTENANCE_PR_METADATA_PATH", str(external))
+
+    assert runner._pr_metadata(tmp_path / "repo") == (
+        "fix: avoid shadowing",
+        "Keeps metadata out of target .git.",
+    )

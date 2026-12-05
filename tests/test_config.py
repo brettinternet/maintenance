@@ -184,4 +184,20 @@ def test_matrix_is_compact_json_ready_for_actions(tmp_path):
     assert matrix["include"][0]["instructions"].startswith("Prefer API type-safety")
     assert matrix["include"][0]["checks"] == [["bun", "test"]]
     assert matrix["include"][0]["checks_prompt"] == "- `bun test`"
+    assert matrix["include"][0]["mise_tools"] is None
     assert matrix["include"][0]["runs_on"] == "macos-15"
+
+
+def test_mise_tools_are_validated_and_included_in_matrix(tmp_path):
+    contents = VALID.replace("    runs_on: macos-15", "    runs_on: macos-15\n    mise_tools: [bun@latest, task]", 1)
+    config = load_config(write_config(tmp_path, contents))
+
+    matrix = json.loads(matrix_json(config))
+    assert matrix["include"][0]["mise_tools"] == ["bun@latest", "task"]
+
+
+@pytest.mark.parametrize("spec", ["-flag", "bun latest", ""])
+def test_mise_tools_reject_invalid_specs(tmp_path, spec):
+    contents = VALID.replace("    runs_on: macos-15", f'    runs_on: macos-15\n    mise_tools: ["{spec}"]', 1)
+    with pytest.raises(ConfigError):
+        load_config(write_config(tmp_path, contents))

@@ -76,8 +76,9 @@ A dry run executes Copilot and the configured checks without creating a branch, 
 - `base_branch: null` uses the repository's default branch.
 - `instructions` optionally narrows the maintenance task for a repository. It is appended to the fixed safety prompt, limited to 8,000 characters, and should not duplicate guidance in the target's `AGENTS.md`.
 - `checks` are argv arrays shown to Copilot before it works, then executed from the target repository root afterward.
+- `mise_tools` optionally restricts or specifies the `mise` tool specs installed for a target repository instead of installing every tool in its `mise.toml`.
 - `runs_on` selects the GitHub-hosted runner label and defaults to `ubuntu-latest`.
-- The workflow installs each target's committed mise toolchain before running the agent.
+- The workflow installs each target's committed mise toolchain (or `mise_tools`) in a sibling checkout isolated from the orchestrator's `mise.toml`.
 - Every enabled repository needs at least one check; configure its actual test, lint, or build gates rather than only a whitespace check.
 - `enabled: false` excludes a repository.
 - The dispatch filter must be exactly `owner/name`.

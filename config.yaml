@@ -16,6 +16,7 @@ defaults:
 repositories:
   - owner: &repository_owner brettinternet
     name: maintenance
+    mise_tools: [python, uv, shellcheck, actionlint]
     checks:
       - [git, diff, --check]
       - [uv, sync, --frozen]
@@ -40,6 +41,7 @@ repositories:
       - [mise, exec, task, --, task, check]
   - owner: *repository_owner
     name: linkding-extension
+    mise_tools: [bun@latest]
     instructions: |
       Check upstream https://github.com/sissbruecker/linkding-extension for changes to incorporate,
       and prefer porting those over other maintenance.
@@ -49,9 +51,10 @@ repositories:
       - [bun, run, build]
   - owner: *repository_owner
     name: local
+    mise_tools: [task, shellcheck, prettier, gitleaks]
     checks:
       - [git, diff, --check]
-      - [mise, exec, task, --, task, check]
+      - [task, check]
   - owner: *repository_owner
     name: backlog
     checks:
@@ -103,6 +106,7 @@ repositories:
       - [bun, run, check]
   - owner: *repository_owner
     name: pi-extensions
+    mise_tools: [bun@latest]
     checks:
       - [git, diff, --check]
       - [bun, install, --frozen-lockfile]
@@ -112,11 +116,8 @@ repositories:
     name: herdr-plugins
     checks:
       - [git, diff, --check]
-      - [python, -m, unittest, discover, -s, tests]
-      - [python, command-palette/test_workspace_overview.py]
-      - [python, command-palette/test_workspace_picker.py]
-      - [python, workbench/test_workbench.py]
-      - [shellcheck, command-palette/open-workspace-overview.sh, command-palette/open-workspace-picker.sh, command-palette/open.sh, command-palette/palette.sh, previous-pane-focus/restore-previous.sh, previous-pane-focus/track-focus.sh, seamless-navigation/dispatch.sh, window-title/set-tab-title-from-pane.sh, window-title/sync-title.sh]
+      - [bash, -euo, pipefail, -c, "find . -type f -name 'test_*.py' -not -path './.git/*' -print0 | xargs -0 -n1 python3"]
+      - [bash, -euo, pipefail, -c, "find . -type f -name '*.sh' -not -path './.git/*' -print0 | xargs -0 shellcheck"]
   - owner: *repository_owner
     name: panelctl
     runs_on: macos-15
@@ -128,22 +129,26 @@ repositories:
   - owner: *repository_owner
     name: HyperWindow
     runs_on: macos-15
+    mise_tools: [task@latest]
     checks:
       - [git, diff, --check]
       - [scripts/test-release-version.sh]
-      - [mise, exec, task, --, task, test:unit]
+      - [task, test:unit]
   - owner: *repository_owner
     name: containers
+    mise_tools: [task, dprint]
     checks:
       - [git, diff, --check]
-      - [mise, exec, task, --, task, check]
+      - [task, check]
   - owner: *repository_owner
     name: project
     checks:
       - [git, diff, --check]
       - [mise, exec, task, --, task, server:setup-ci]
       - [mise, exec, task, --, task, client:setup-ci]
-      - [mise, exec, task, --, task, ci]
+      - [mise, exec, task, --, task, check]
+      - [mise, exec, task, --, task, server:test]
+      - [mise, exec, task, --, task, client:test]
   - owner: *repository_owner
     name: mic-mute
     runs_on: macos-15
@@ -159,11 +164,12 @@ repositories:
       - [mise, exec, task, --, task, check]
   - owner: *repository_owner
     name: slackbot
+    mise_tools: [bun, prettier, go@1.26, gitleaks, task]
     checks:
       - [git, diff, --check]
-      - [mise, exec, task, --, task, setup:gobin]
-      - [mise, exec, task, --, task, check]
-      - [mise, exec, task, --, task, test]
+      - [task, setup:gobin]
+      - [task, check]
+      - [task, test]
   - owner: *repository_owner
     name: slack-desk-bot
     checks:
@@ -182,12 +188,15 @@ repositories:
       - [./.github/scripts/check-homebrew-tap.sh, brettinternet/tap, hum]
   - owner: *repository_owner
     name: homelab
+    mise_tools: [task, shellcheck, node, bun, prettier]
     instructions: |
       Prefer maintenance to validation, documentation, and local tooling.
       Do not change deployed services, host configuration, or encrypted secret files.
     checks:
       - [git, diff, --check]
-      - [mise, exec, task, --, task, check]
+      - [task, sops:check]
+      - [bash, -euo, pipefail, -c, "find . -type f \\( -name '*.sh' -o -name '*.bash' -o -name '*.ksh' -o -name '*.bashrc' -o -name '*.bash_profile' -o -name '*.bash_login' -o -name '*.bash_logout' \\) -not -path './.venv/*' -not -path './.git/*' -print0 | xargs -0 shellcheck"]
+      - [prettier, --check, "**/*.{yaml,yml}"]
   - owner: *repository_owner
     name: stream-deck-hammerspoon
     checks:
@@ -199,13 +208,14 @@ repositories:
       - [bun, run, validate]
   - owner: *repository_owner
     name: slides
+    mise_tools: [biome, bun, hugo-extended, node, task@latest]
     instructions: |
       Prefer maintenance to shared layouts, scripts, tooling, and tests.
       Do not rewrite authored slide content or change the presentation design.
     checks:
       - [git, diff, --check]
       - [bun, install, --frozen-lockfile]
-      - [mise, exec, task, --, task, check]
+      - [task, check]
   - owner: *repository_owner
     name: scad
     instructions: |

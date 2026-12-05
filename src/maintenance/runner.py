@@ -28,6 +28,8 @@ FORBIDDEN_PATH_NAMES = (".gitmodules",)
 PR_METADATA_PATH = Path(".git/maintenance-pr.json")
 PR_TITLE_MAX_LENGTH = 72
 PR_DESCRIPTION_MAX_LENGTH = 300
+CHECK_TIMEOUT_SECONDS = 600
+_HARDENED_GIT_FLAGS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
 
 
 def forbidden_paths(paths: Sequence[str]) -> list[str]:
@@ -35,7 +37,7 @@ def forbidden_paths(paths: Sequence[str]) -> list[str]:
 
     rejected: set[str] = set()
     for path in paths:
-        normalized = path.replace("\\", "/")
+        normalized = path.replace("\\", "/").casefold()
         if (
             normalized in FORBIDDEN_PATH_NAMES
             or any(normalized.endswith(f"/{name}") for name in FORBIDDEN_PATH_NAMES)
@@ -54,12 +56,21 @@ def _reject_forbidden_paths(paths: Sequence[str], context: str = "forbidden path
         raise RunnerError(f"{context}: " + ", ".join(rejected))
 
 
+def _git_command(*args: str) -> list[str]:
+    return ["git", *_HARDENED_GIT_FLAGS, *args]
+
+
+def _gh_binary() -> str:
+    return os.environ.get("MAINTENANCE_GH_BIN") or "gh"
+
+
 def _run(
     command: Sequence[str],
     cwd: Path,
     *,
     env: Mapping[str, str] | None = None,
     capture_output: bool = False,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
@@ -69,7 +80,11 @@ def _run(
             check=False,
             capture_output=capture_output,
             text=True,
+            timeout=timeout,
         )
+    except subprocess.TimeoutExpired as error:
+        rendered = " ".join(command)
+        raise RunnerError(f"command timed out after {timeout}s: {rendered}") from error
     except OSError as error:
         rendered = " ".join(command)
         raise RunnerError(f"could not run {rendered!r}: {error}") from error
@@ -81,8 +96,9 @@ def _checked(
     *,
     env: Mapping[str, str] | None = None,
     capture_output: bool = False,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    result = _run(command, cwd, env=env, capture_output=capture_output)
+    result = _run(command, cwd, env=env, capture_output=capture_output, timeout=timeout)
     if result.returncode != 0:
         detail = ""
         if capture_output:
@@ -98,6 +114,7 @@ def _git_bytes(command: Sequence[str], cwd: Path) -> bytes:
         result = subprocess.run(
             list(command),
             cwd=cwd,
+            env=_checks_environment(),
             check=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -115,19 +132,24 @@ def _nul_paths(output: bytes) -> list[str]:
 
 
 def _git_status(cwd: Path) -> bytes:
-    return _git_bytes(["git", "status", "--porcelain=v1", "-z"], cwd)
+    return _git_bytes(_git_command("status", "--porcelain=v1", "-z"), cwd)
 
 
 def _git_head(cwd: Path) -> str:
-    result = _checked(["git", "rev-parse", "HEAD"], cwd, capture_output=True)
+    result = _checked(
+        _git_command("rev-parse", "HEAD"),
+        cwd,
+        env=_checks_environment(),
+        capture_output=True,
+    )
     return result.stdout.strip()
 
 
 def changed_paths(cwd: Path) -> list[str]:
     """Return tracked and untracked paths that would be candidates for commit."""
 
-    tracked = _nul_paths(_git_bytes(["git", "diff", "--name-only", "-z", "HEAD"], cwd))
-    untracked = _nul_paths(_git_bytes(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd))
+    tracked = _nul_paths(_git_bytes(_git_command("diff", "--name-only", "-z", "HEAD"), cwd))
+    untracked = _nul_paths(_git_bytes(_git_command("ls-files", "--others", "--exclude-standard", "-z"), cwd))
     return sorted(set(tracked + untracked))
 
 
@@ -153,7 +175,7 @@ def has_open_automated_pr(repository: str, cwd: Path | None = None) -> bool:
     working_directory = cwd or Path.cwd()
     result = _checked(
         [
-            "gh",
+            _gh_binary(),
             "pr",
             "list",
             "--repo",
@@ -231,7 +253,7 @@ def _base_branch(matrix: Mapping[str, Any], cwd: Path, repository: str) -> str:
     if expected:
         return expected
     result = _checked(
-        ["gh", "repo", "view", repository, "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"],
+        [_gh_binary(), "repo", "view", repository, "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"],
         cwd,
         env=_github_environment(),
         capture_output=True,
@@ -244,10 +266,15 @@ def _base_branch(matrix: Mapping[str, Any], cwd: Path, repository: str) -> str:
 
 def _checks_environment() -> dict[str, str]:
     environment = os.environ.copy()
-    # Checks are configured argv, but should not receive either workflow or App
-    # credential merely because they run in the finalization process.
+    # Checks and local git commands must not receive workflow/PAT credentials
+    # or inherit the orchestrator's Python virtualenv.
     environment.pop("GH_TOKEN", None)
     environment.pop("GITHUB_TOKEN", None)
+    virtual_env = environment.pop("VIRTUAL_ENV", None)
+    if virtual_env and "PATH" in environment:
+        venv_bin = str(Path(virtual_env) / "bin")
+        path_entries = [entry for entry in environment["PATH"].split(os.pathsep) if entry != venv_bin]
+        environment["PATH"] = os.pathsep.join(path_entries)
     return environment
 
 
@@ -257,7 +284,7 @@ def _run_checks(checks: Sequence[Sequence[str]], cwd: Path) -> None:
     environment = _checks_environment()
     for index, command in enumerate(checks, start=1):
         print(f"Running configured check {index}: {' '.join(command)}")
-        result = _run(command, cwd, env=environment)
+        result = _run(command, cwd, env=environment, timeout=CHECK_TIMEOUT_SECONDS)
         if result.returncode != 0:
             raise RunnerError(f"configured check {index} failed with exit code {result.returncode}")
 
@@ -267,8 +294,15 @@ def _maintenance_branch() -> str:
     return f"maintenance/{timestamp}-{uuid.uuid4().hex[:12]}"
 
 
+def _pr_metadata_path(cwd: Path) -> Path:
+    configured = os.environ.get("MAINTENANCE_PR_METADATA_PATH")
+    if configured:
+        return Path(configured)
+    return cwd / PR_METADATA_PATH
+
+
 def _pr_metadata(cwd: Path) -> tuple[str, str]:
-    metadata_path = cwd / PR_METADATA_PATH
+    metadata_path = _pr_metadata_path(cwd)
     try:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     except FileNotFoundError as error:
@@ -299,9 +333,7 @@ def _pr_metadata(cwd: Path) -> tuple[str, str]:
 
 def _git_with_app_token(command: Sequence[str], cwd: Path, token: str) -> None:
     encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
-    environment = os.environ.copy()
-    environment.pop("GH_TOKEN", None)
-    environment.pop("GITHUB_TOKEN", None)
+    environment = _checks_environment()
     environment.update(
         {
             "GIT_CONFIG_COUNT": "1",
@@ -309,7 +341,11 @@ def _git_with_app_token(command: Sequence[str], cwd: Path, token: str) -> None:
             "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {encoded}",
         }
     )
-    _checked(["git", *command], cwd, env=environment)
+    _checked(
+        ["git", *_HARDENED_GIT_FLAGS, "-c", "credential.helper=", *command],
+        cwd,
+        env=environment,
+    )
 
 
 def _create_pr(
@@ -336,7 +372,7 @@ def _create_pr(
         body_path = Path(temporary_directory) / "body.md"
         body_path.write_text(body + "\n", encoding="utf-8")
         command = [
-            "gh",
+            _gh_binary(),
             "pr",
             "create",
             "--repo",
@@ -362,7 +398,6 @@ def finalize(matrix_argument: str | None = None, repo_root: str | Path = ".") ->
     repository = _repository_identifier(_matrix_string(matrix, "repository"))
     author_name = _matrix_string(matrix, "commit_author_name")
     author_email = _matrix_string(matrix, "commit_author_email")
-    _matrix_string(matrix, "model")  # Model selection is consumed by the preceding Copilot step.
     checks = _matrix_checks(matrix)
     base_branch = matrix.get("base_branch")
     if base_branch is not None and (not isinstance(base_branch, str) or not base_branch):
@@ -378,6 +413,7 @@ def finalize(matrix_argument: str | None = None, repo_root: str | Path = ".") ->
     if not cwd.is_dir():
         raise RunnerError(f"repository directory does not exist: {cwd}")
 
+    git_env = _checks_environment()
     expected_head = os.environ.get("MAINTENANCE_BASE_SHA")
     if expected_head:
         if len(expected_head) != 40 or any(character not in "0123456789abcdef" for character in expected_head):
@@ -386,7 +422,12 @@ def finalize(matrix_argument: str | None = None, repo_root: str | Path = ".") ->
             raise RunnerError("Copilot changed HEAD; refusing to publish an agent-created commit")
     expected_branch = os.environ.get("MAINTENANCE_BASE_BRANCH")
     if expected_branch:
-        current_branch = _checked(["git", "branch", "--show-current"], cwd, capture_output=True).stdout.strip()
+        current_branch = _checked(
+            _git_command("branch", "--show-current"),
+            cwd,
+            env=git_env,
+            capture_output=True,
+        ).stdout.strip()
         if current_branch != expected_branch:
             raise RunnerError("Copilot changed branches; refusing to publish")
 
@@ -428,17 +469,18 @@ def finalize(matrix_argument: str | None = None, repo_root: str | Path = ".") ->
         raise RunnerError("GH_TOKEN is required to publish maintenance changes")
     resolved_base_branch = _base_branch(matrix, cwd, repository)
     branch = _maintenance_branch()
-    _checked(["git", "switch", "--create", branch], cwd)
-    _checked(["git", "config", "user.name", author_name], cwd)
-    _checked(["git", "config", "user.email", author_email], cwd)
-    _checked(["git", "add", "--all"], cwd)
-    staged_paths = _nul_paths(_git_bytes(["git", "diff", "--cached", "--name-only", "-z"], cwd))
+    _checked(_git_command("switch", "--create", branch), cwd, env=git_env)
+    _checked(_git_command("config", "user.name", author_name), cwd, env=git_env)
+    _checked(_git_command("config", "user.email", author_email), cwd, env=git_env)
+    _checked(_git_command("add", "--all"), cwd, env=git_env)
+    staged_paths = _nul_paths(_git_bytes(_git_command("diff", "--cached", "--name-only", "-z"), cwd))
     _reject_forbidden_paths(staged_paths, context="forbidden paths staged")
     if not staged_paths:
         print("Nothing is staged after safety checks; skipping commit and pull request.")
         return 0
-    _checked(["git", "commit", "-m", title], cwd)
-    _git_with_app_token(["push", "--set-upstream", "origin", branch], cwd, token)
+    _checked(_git_command("commit", "-m", title), cwd, env=git_env)
+    push_url = f"https://github.com/{repository}.git"
+    _git_with_app_token(["push", push_url, f"HEAD:refs/heads/{branch}"], cwd, token)
     _create_pr(
         cwd,
         repository,
