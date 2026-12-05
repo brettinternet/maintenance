@@ -74,7 +74,8 @@ def test_filter_selects_one_repository_case_insensitively(tmp_path):
 
     matrix = config.matrix("ACME/API")
     assert [entry["repository"] for entry in matrix["include"]] == ["acme/api"]
-    assert config.matrix("acme/missing")["include"] == []
+    with pytest.raises(ConfigError, match="matched no enabled repository"):
+        config.matrix("acme/missing")
 
 
 @pytest.mark.parametrize(
@@ -181,10 +182,12 @@ def test_matrix_is_compact_json_ready_for_actions(tmp_path):
 
     matrix = json.loads(matrix_json(config))
     assert set(matrix) == {"include"}
+    assert matrix["include"][0]["artifact_name"] == "proposal-acme--api"
     assert matrix["include"][0]["instructions"].startswith("Prefer API type-safety")
     assert matrix["include"][0]["checks"] == [["bun", "test"]]
     assert matrix["include"][0]["checks_prompt"] == "- `bun test`"
     assert matrix["include"][0]["mise_tools"] is None
+    assert matrix["include"][0]["skip_if_no_activity"] is False
     assert matrix["include"][0]["runs_on"] == "macos-15"
 
 

@@ -2,7 +2,7 @@ name: Repository maintenance
 
 on:
   schedule:
-    - cron: "17 4 * * 1"
+    - cron: "17 22 * * 0"
   workflow_dispatch:
     inputs:
       repository:
@@ -27,10 +27,11 @@ jobs:
   plan:
     name: Validate configuration and plan matrix
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       has_targets: ${{ steps.matrix.outputs.has_targets }}
+      dry_run: ${{ steps.matrix.outputs.dry_run }}
     steps:
       - name: Check out orchestrator
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,6 +50,7 @@ jobs:
       - name: Emit target matrix
         id: matrix
         env:
+          GH_TOKEN: ${{ secrets.MAINTENANCE_GITHUB_TOKEN }}
           MAINTENANCE_REPOSITORY_FILTER: ${{ github.event_name == 'workflow_dispatch' && inputs.repository || '' }}
           MAINTENANCE_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
         run: |
@@ -56,10 +58,12 @@ jobs:
             --config config.yaml \
             --filter "$MAINTENANCE_REPOSITORY_FILTER" \
             --dry-run "$MAINTENANCE_DRY_RUN" \
+            --resolve-github \
+            --summary "$GITHUB_STEP_SUMMARY" \
             --output "$GITHUB_OUTPUT"
 
-  maintain:
-    name: Maintain ${{ matrix.repository }}
+  propose:
+    name: Propose ${{ matrix.repository }}
     needs: plan
     if: needs.plan.outputs.has_targets == 'true'
     runs-on: ${{ matrix.runs_on }}
@@ -70,7 +74,7 @@ jobs:
       copilot-requests: write
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 3
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - name: Check out orchestrator tools
@@ -81,6 +85,21 @@ jobs:
           token: ${{ github.token }}
           persist-credentials: false
           path: orchestrator
+      - name: Check out target repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.base_branch || '' }}
+          token: ${{ secrets.MAINTENANCE_READ_TOKEN || github.token }}
+          persist-credentials: false
+          fetch-depth: 0
+          path: target
+      - name: Record target base revision
+        id: target-base
+        working-directory: target
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "branch=$(git branch --show-current)" >> "$GITHUB_OUTPUT"
       - name: Install pinned Copilot CLI and runner tools
         uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
@@ -91,38 +110,7 @@ jobs:
       - name: Install orchestrator dependencies
         working-directory: orchestrator
         run: mise exec uv -- uv sync --frozen
-      - name: Skip when an automated maintenance PR is already open
-        id: existing
-        working-directory: orchestrator
-        env:
-          GH_TOKEN: ${{ secrets.MAINTENANCE_GITHUB_TOKEN }}
-          MAINTENANCE_REPOSITORY: ${{ matrix.repository }}
-        run: |
-          if [[ "$(mise exec gh -- .venv/bin/python scripts/check-open-pr.py "$MAINTENANCE_REPOSITORY")" == "true" ]]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "An open maintenance PR already exists; skipping this repository."
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Check out target repository
-        if: steps.existing.outputs.skip != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ matrix.repository }}
-          ref: ${{ matrix.base_branch || '' }}
-          token: ${{ secrets.MAINTENANCE_GITHUB_TOKEN }}
-          persist-credentials: false
-          fetch-depth: 0
-          path: target
-      - name: Record target base revision
-        id: target-base
-        if: steps.existing.outputs.skip != 'true'
-        working-directory: target
-        run: |
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "branch=$(git branch --show-current)" >> "$GITHUB_OUTPUT"
       - name: Install target repository toolchain
-        if: steps.existing.outputs.skip != 'true'
         env:
           MAINTENANCE_MISE_TOOLS_JSON: ${{ toJSON(matrix.mise_tools) }}
         working-directory: target
@@ -142,11 +130,11 @@ jobs:
             fi
           fi
       - name: Ask Copilot for one low-risk maintenance task
-        if: steps.existing.outputs.skip != 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           MAINTENANCE_MODEL: ${{ matrix.model }}
           MAINTENANCE_INSTRUCTIONS: ${{ matrix.instructions || '' }}
+          MAINTENANCE_RECENT_PRS_PROMPT: ${{ matrix.recent_prs_prompt || '' }}
           MAINTENANCE_CHECKS_PROMPT: ${{ matrix.checks_prompt }}
           MAINTENANCE_PR_METADATA_PATH: ${{ runner.temp }}/maintenance-pr.json
         working-directory: target
@@ -154,16 +142,111 @@ jobs:
           MAINTENANCE_COPILOT_NODE="$(mise -C "$GITHUB_WORKSPACE/orchestrator" which node)" \
           MAINTENANCE_COPILOT_BIN="$(mise -C "$GITHUB_WORKSPACE/orchestrator" which copilot)" \
           "$GITHUB_WORKSPACE/orchestrator/scripts/run-copilot.sh" "$GITHUB_WORKSPACE/orchestrator/prompts/maintenance.md"
-      - name: Run safety gates and publish
-        if: steps.existing.outputs.skip != 'true'
+      - name: Validate changes and prepare proposal
+        id: prepare
         env:
-          GH_TOKEN: ${{ secrets.MAINTENANCE_GITHUB_TOKEN }}
           MAINTENANCE_BASE_SHA: ${{ steps.target-base.outputs.sha }}
           MAINTENANCE_BASE_BRANCH: ${{ steps.target-base.outputs.branch }}
           MAINTENANCE_MATRIX_JSON: ${{ toJSON(matrix) }}
           MAINTENANCE_PR_METADATA_PATH: ${{ runner.temp }}/maintenance-pr.json
         run: |
-          MAINTENANCE_GH_BIN="$(mise -C "$GITHUB_WORKSPACE/orchestrator" which gh)" \
-          "$GITHUB_WORKSPACE/orchestrator/.venv/bin/python" \
-            "$GITHUB_WORKSPACE/orchestrator/scripts/finalize-maintenance.py" \
-            --repo-root "$GITHUB_WORKSPACE/target"
+          "$GITHUB_WORKSPACE/orchestrator/.venv/bin/maintenance" prepare \
+            --repo-root "$GITHUB_WORKSPACE/target" \
+            --proposal-dir "${{ runner.temp }}/proposal" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Upload proposal artifact
+        if: steps.prepare.outputs.has_proposal == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ runner.temp }}/proposal
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Publish verified proposals
+    needs: [plan, propose]
+    if: >-
+      always()
+      && needs.plan.result == 'success'
+      && needs.plan.outputs.has_targets == 'true'
+      && needs.plan.outputs.dry_run != 'true'
+      && (needs.propose.result == 'success' || needs.propose.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out orchestrator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.12.1"
+      - name: Install orchestrator dependencies
+        run: uv sync --frozen
+      - name: Download proposal artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: proposal-*
+          path: ${{ runner.temp }}/proposals
+          merge-multiple: false
+      - name: Apply and publish proposals
+        env:
+          GH_TOKEN: ${{ secrets.MAINTENANCE_GITHUB_TOKEN }}
+          MAINTENANCE_MATRIX_JSON: ${{ needs.plan.outputs.matrix }}
+        run: |
+          uv run maintenance publish \
+            --proposals-dir "${{ runner.temp }}/proposals" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+  summary:
+    name: Report workflow summary
+    needs: [plan, propose, publish]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Write run summary and report failures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+          PROPOSE_RESULT: ${{ needs.propose.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          HEALTHCHECK_URL: ${{ secrets.MAINTENANCE_HEALTHCHECK_URL }}
+        run: |
+          failed_jobs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" --paginate \
+            --jq '.jobs[] | select(.conclusion == "failure") | "| \(.name) | \((.steps | map(select(.conclusion == "failure")) | .[0].name) // "unknown") |"')
+          {
+            echo "## Run summary"
+            echo ""
+            echo "- plan: \`${PLAN_RESULT}\`"
+            echo "- propose: \`${PROPOSE_RESULT}\`"
+            echo "- publish: \`${PUBLISH_RESULT}\`"
+            if [[ -n "$failed_jobs" ]]; then
+              echo ""
+              echo "### Failed jobs"
+              echo ""
+              echo "| Job | Failed step |"
+              echo "| --- | --- |"
+              echo "$failed_jobs"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ -n "${HEALTHCHECK_URL:-}" ]]; then
+            base_url=${HEALTHCHECK_URL%/}
+            if [[ "$PLAN_RESULT" == "failure" || "$PROPOSE_RESULT" == "failure" || "$PUBLISH_RESULT" == "failure" ]]; then
+              curl -fsS --max-time 10 --retry 2 "${base_url}/fail" --data-raw "${failed_jobs:-Maintenance workflow failed}" >/dev/null || true
+            else
+              curl -fsS --max-time 10 --retry 2 "$base_url" >/dev/null || true
+            fi
+          fi

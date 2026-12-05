@@ -50,6 +50,7 @@ class RepositoryConfig:
     instructions: str | None
     checks: tuple[tuple[str, ...], ...]
     mise_tools: tuple[str, ...] | None
+    skip_if_no_activity: bool
     draft_pr: bool
     runs_on: str
 
@@ -57,13 +58,18 @@ class RepositoryConfig:
     def repository(self) -> str:
         return f"{self.owner}/{self.name}"
 
-    def matrix_entry(self, dry_run: bool) -> dict[str, Any]:
+    @property
+    def artifact_name(self) -> str:
+        return f"proposal-{self.owner}--{self.name}"
+
+    def matrix_entry(self, dry_run: bool, recent_prs_prompt: str = "") -> dict[str, Any]:
         """Return the JSON-safe object consumed by a GitHub Actions matrix."""
 
         return {
             "repository": self.repository,
             "owner": self.owner,
             "name": self.name,
+            "artifact_name": self.artifact_name,
             "enabled": self.enabled,
             "model": self.model,
             "commit_author_name": self.commit_author_name,
@@ -72,7 +78,9 @@ class RepositoryConfig:
             "instructions": self.instructions,
             "checks": [list(command) for command in self.checks],
             "checks_prompt": "\n".join(f"- `{shlex.join(command)}`" for command in self.checks),
+            "recent_prs_prompt": recent_prs_prompt,
             "mise_tools": list(self.mise_tools) if self.mise_tools is not None else None,
+            "skip_if_no_activity": self.skip_if_no_activity,
             "draft_pr": self.draft_pr,
             "runs_on": self.runs_on,
             "dry_run": dry_run,
@@ -87,15 +95,26 @@ class MaintenanceConfig:
     defaults: RepositoryConfig
     repositories: tuple[RepositoryConfig, ...]
 
-    def matrix(self, repository_filter: str | None = None, dry_run: bool = False) -> dict[str, list[dict[str, Any]]]:
-        """Build the Actions ``include`` matrix after applying filtering."""
+    def selected_repositories(self, repository_filter: str | None = None) -> tuple[RepositoryConfig, ...]:
+        """Return enabled repositories matching the optional owner/name filter."""
 
         normalized_filter = parse_repository_filter(repository_filter)
-        entries = [
-            repository.matrix_entry(dry_run)
+        selected = tuple(
+            repository
             for repository in self.repositories
             if repository.enabled
             and (normalized_filter is None or repository.repository.casefold() == normalized_filter.casefold())
+        )
+        if normalized_filter is not None and not selected:
+            raise ConfigError(f"repository filter {normalized_filter!r} matched no enabled repository")
+        return selected
+
+    def matrix(self, repository_filter: str | None = None, dry_run: bool = False) -> dict[str, list[dict[str, Any]]]:
+        """Build the Actions ``include`` matrix after applying filtering."""
+
+        entries = [
+            repository.matrix_entry(dry_run)
+            for repository in self.selected_repositories(repository_filter)
         ]
         return {"include": entries}
 
@@ -122,7 +141,7 @@ def _string(value: Any, location: str, *, allow_empty: bool = False) -> str:
         raise ConfigError(f"{location} must be a string")
     if not allow_empty and not value:
         raise ConfigError(f"{location} must not be empty")
-    if "\x00" in value or any(ord(character) < 32 for character in value):
+    if any(unicodedata.category(character) == "Cc" for character in value):
         raise ConfigError(f"{location} must not contain control characters")
     return value
 
@@ -262,6 +281,7 @@ def _options(value: Any, location: str, inherited: Mapping[str, Any]) -> dict[st
         "instructions",
         "checks",
         "mise_tools",
+        "skip_if_no_activity",
         "draft_pr",
         "runs_on",
     }
@@ -274,6 +294,7 @@ def _options(value: Any, location: str, inherited: Mapping[str, Any]) -> dict[st
         "instructions": inherited["instructions"],
         "checks": inherited["checks"],
         "mise_tools": inherited["mise_tools"],
+        "skip_if_no_activity": inherited["skip_if_no_activity"],
         "draft_pr": inherited["draft_pr"],
         "runs_on": inherited["runs_on"],
     }
@@ -297,6 +318,10 @@ def _options(value: Any, location: str, inherited: Mapping[str, Any]) -> dict[st
         resolved["checks"] = _checks(options["checks"], f"{location}.checks")
     if "mise_tools" in options:
         resolved["mise_tools"] = _mise_tools(options["mise_tools"], f"{location}.mise_tools")
+    if "skip_if_no_activity" in options:
+        if not isinstance(options["skip_if_no_activity"], bool):
+            raise ConfigError(f"{location}.skip_if_no_activity must be a boolean")
+        resolved["skip_if_no_activity"] = options["skip_if_no_activity"]
     if "draft_pr" in options:
         if not isinstance(options["draft_pr"], bool):
             raise ConfigError(f"{location}.draft_pr must be a boolean")
@@ -318,6 +343,7 @@ def _repository_config(owner: str, name: str, options: Mapping[str, Any]) -> Rep
         instructions=options["instructions"],
         checks=options["checks"],
         mise_tools=options["mise_tools"],
+        skip_if_no_activity=options["skip_if_no_activity"],
         draft_pr=options["draft_pr"],
         runs_on=options["runs_on"],
     )
@@ -334,6 +360,7 @@ _BUILTIN_DEFAULTS: dict[str, Any] = {
     "instructions": None,
     "checks": tuple(),
     "mise_tools": None,
+    "skip_if_no_activity": False,
     "draft_pr": True,
     "runs_on": "ubuntu-latest",
 }
@@ -370,6 +397,7 @@ def _parse_document(document: Any, source: str) -> MaintenanceConfig:
                 "instructions",
                 "checks",
                 "mise_tools",
+                "skip_if_no_activity",
                 "draft_pr",
                 "runs_on",
             },

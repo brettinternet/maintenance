@@ -8,14 +8,15 @@ defaults:
     name: brett
     email: 20871604+brettinternet@users.noreply.github.com
   base_branch: null
-  checks:
-    - [git, diff, --check]
+  checks: []
+  skip_if_no_activity: true
   draft_pr: false
   runs_on: ubuntu-latest
 
 repositories:
   - owner: &repository_owner brettinternet
     name: maintenance
+    draft_pr: true
     mise_tools: [python, uv, shellcheck, actionlint]
     checks:
       - [git, diff, --check]
@@ -25,6 +26,7 @@ repositories:
       - [actionlint, -config-file, .github/actionlint.yaml, .github/workflows/maintenance.yml]
   - owner: *repository_owner
     name: agents
+    draft_pr: true
     instructions: |
       Prefer maintenance to sandbox validation, documentation, and local tooling.
       Do not perform external actions, add scheduled jobs, modify encrypted secrets, or add results or memories.
@@ -180,6 +182,7 @@ repositories:
   - owner: *repository_owner
     name: homebrew-tap
     runs_on: macos-15
+    draft_pr: true
     instructions: |
       The brettinternet/hum release workflow automatically updates Formula/hum.rb.
       Do not manually bump Hum versions or checksums; look for another worthwhile maintenance task.
@@ -188,6 +191,7 @@ repositories:
       - [./.github/scripts/check-homebrew-tap.sh, brettinternet/tap, hum]
   - owner: *repository_owner
     name: homelab
+    draft_pr: true
     mise_tools: [task, shellcheck, node, bun, prettier]
     instructions: |
       Prefer maintenance to validation, documentation, and local tooling.

@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unicodedata
+import urllib.parse
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .config import ConfigError, parse_repository_identifier
+from .config import ConfigError, MaintenanceConfig, RepositoryConfig, parse_repository_identifier
 
 
 class RunnerError(RuntimeError):
@@ -27,7 +30,9 @@ FORBIDDEN_PATH_PREFIXES = (".github/workflows", ".github/actions")
 FORBIDDEN_PATH_NAMES = (".gitmodules",)
 PR_METADATA_PATH = Path(".git/maintenance-pr.json")
 PR_TITLE_MAX_LENGTH = 72
-PR_DESCRIPTION_MAX_LENGTH = 300
+PR_DESCRIPTION_MAX_LENGTH = 1000
+RECENT_PRS_LIMIT = 5
+RECENT_PR_COMMENT_MAX_LENGTH = 180
 CHECK_TIMEOUT_SECONDS = 600
 _HARDENED_GIT_FLAGS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
 
@@ -220,7 +225,7 @@ def _load_matrix(argument: str | None) -> dict[str, Any]:
 
 def _matrix_string(matrix: Mapping[str, Any], key: str) -> str:
     value = matrix.get(key)
-    if not isinstance(value, str) or not value or any(ord(character) < 32 for character in value):
+    if not isinstance(value, str) or not value or any(unicodedata.category(character) == "Cc" for character in value):
         raise RunnerError(f"matrix field {key!r} must be a non-empty string")
     return value
 
@@ -235,7 +240,7 @@ def _matrix_checks(matrix: Mapping[str, Any]) -> list[list[str]]:
     for command_index, command in enumerate(value):
         if not isinstance(command, list) or not command or any(not isinstance(argument, str) for argument in command):
             raise RunnerError(f"matrix checks[{command_index}] must be a non-empty argv array")
-        if any(any(ord(character) < 32 for character in argument) for argument in command):
+        if any(any(unicodedata.category(character) == "Cc" for character in argument) for argument in command):
             raise RunnerError(f"matrix checks[{command_index}] must not contain control characters")
         if not command[0]:
             raise RunnerError(f"matrix checks[{command_index}][0] must not be empty")
@@ -301,6 +306,38 @@ def _pr_metadata_path(cwd: Path) -> Path:
     return cwd / PR_METADATA_PATH
 
 
+def _validate_pr_metadata(metadata: Any) -> tuple[str, str]:
+    if not isinstance(metadata, dict):
+        raise RunnerError("Copilot pull request metadata must be a JSON object")
+
+    title = metadata.get("title")
+    if not isinstance(title, str) or not title.strip():
+        raise RunnerError("Copilot pull request metadata 'title' must be a non-empty string")
+    title = title.strip()
+    if any(unicodedata.category(character) in {"Cc", "Zl", "Zp"} for character in title):
+        raise RunnerError("Copilot pull request metadata 'title' must be a single line")
+    if len(title) > PR_TITLE_MAX_LENGTH:
+        raise RunnerError(f"Copilot pull request metadata 'title' exceeds {PR_TITLE_MAX_LENGTH} characters")
+
+    description = metadata.get("description")
+    if not isinstance(description, str) or not description.strip():
+        raise RunnerError("Copilot pull request metadata 'description' must be a non-empty string")
+    description = description.strip()
+    if any(
+        (unicodedata.category(character) == "Cc" and character != "\n")
+        or unicodedata.category(character) in {"Zl", "Zp"}
+        for character in description
+    ):
+        raise RunnerError(
+            "Copilot pull request metadata 'description' must not contain control characters or Unicode line breaks"
+        )
+    if len(description) > PR_DESCRIPTION_MAX_LENGTH:
+        raise RunnerError(
+            f"Copilot pull request metadata 'description' exceeds {PR_DESCRIPTION_MAX_LENGTH} characters"
+        )
+    return title, description
+
+
 def _pr_metadata(cwd: Path) -> tuple[str, str]:
     metadata_path = _pr_metadata_path(cwd)
     try:
@@ -309,26 +346,450 @@ def _pr_metadata(cwd: Path) -> tuple[str, str]:
         raise RunnerError("Copilot did not provide pull request metadata") from error
     except (OSError, json.JSONDecodeError) as error:
         raise RunnerError(f"could not read Copilot pull request metadata: {error}") from error
-    if not isinstance(metadata, dict):
-        raise RunnerError("Copilot pull request metadata must be a JSON object")
+    return _validate_pr_metadata(metadata)
 
-    values: list[str] = []
-    for field, maximum_length in (
-        ("title", PR_TITLE_MAX_LENGTH),
-        ("description", PR_DESCRIPTION_MAX_LENGTH),
-    ):
-        value = metadata.get(field)
-        if not isinstance(value, str) or not value.strip():
-            raise RunnerError(f"Copilot pull request metadata {field!r} must be a non-empty string")
-        value = value.strip()
-        if any(unicodedata.category(character) in {"Cc", "Zl", "Zp"} for character in value):
-            raise RunnerError(f"Copilot pull request metadata {field!r} must be a single line")
-        if len(value) > maximum_length:
-            raise RunnerError(
-                f"Copilot pull request metadata {field!r} exceeds {maximum_length} characters"
+
+def _reject_submodules(cwd: Path) -> None:
+    raw = _git_bytes(_git_command("diff", "--cached", "--raw", "-z"), cwd)
+    for token in raw.split(b"\0"):
+        if token.startswith(b":"):
+            fields = token[1:].decode("utf-8", "replace").split()
+            if len(fields) >= 2 and fields[1] == "160000":
+                raise RunnerError("staged changes include a git submodule entry")
+
+
+def _reject_unexpected_check_changes(before: set[str], after: Sequence[str]) -> None:
+    unexpected = sorted(set(after) - before)
+    if unexpected:
+        raise RunnerError("configured checks dirtied unexpected paths: " + ", ".join(unexpected))
+
+
+def _verify_base_state(cwd: Path, git_env: Mapping[str, str]) -> str:
+    expected_head = os.environ.get("MAINTENANCE_BASE_SHA")
+    current_head = _git_head(cwd) if expected_head else ""
+    if expected_head:
+        if len(expected_head) != 40 or any(character not in "0123456789abcdef" for character in expected_head):
+            raise RunnerError("MAINTENANCE_BASE_SHA must be a 40-character commit SHA")
+        if current_head != expected_head:
+            raise RunnerError("Copilot changed HEAD; refusing to publish an agent-created commit")
+    expected_branch = os.environ.get("MAINTENANCE_BASE_BRANCH")
+    if expected_branch:
+        current_branch = _checked(
+            _git_command("branch", "--show-current"),
+            cwd,
+            env=git_env,
+            capture_output=True,
+        ).stdout.strip()
+        if current_branch != expected_branch:
+            raise RunnerError("Copilot changed branches; refusing to publish")
+    return current_head or expected_head or ""
+
+
+def _parse_iso_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _format_recent_prs(pull_requests: Sequence[Mapping[str, Any]]) -> str:
+    lines: list[str] = []
+    for pull_request in pull_requests:
+        state = str(pull_request.get("state") or "").upper()
+        if state == "OPEN":
+            continue
+        number = pull_request.get("number")
+        title = str(pull_request.get("title") or "").strip()
+        if not title:
+            continue
+        label = "merged" if pull_request.get("mergedAt") else "closed, not merged"
+        line = f"- #{number} ({label}): {title}"
+        if label == "closed, not merged":
+            comments = pull_request.get("comments")
+            if isinstance(comments, list) and comments:
+                last_body = str(comments[-1].get("body") or "").strip()
+                if last_body:
+                    compact = " ".join(last_body.split())
+                    if len(compact) > RECENT_PR_COMMENT_MAX_LENGTH:
+                        compact = compact[: RECENT_PR_COMMENT_MAX_LENGTH - 1].rstrip() + "…"
+                    line += f' — "{compact}"'
+        lines.append(line)
+        if len(lines) >= RECENT_PRS_LIMIT:
+            break
+    return "\n".join(lines)
+
+
+def _list_maintenance_prs(repository: str, cwd: Path) -> list[dict[str, Any]]:
+    result = _checked(
+        [
+            _gh_binary(),
+            "pr",
+            "list",
+            "--repo",
+            repository,
+            "--state",
+            "all",
+            "--limit",
+            "20",
+            "--json",
+            "number,title,state,headRefName,createdAt,closedAt,mergedAt,comments",
+        ],
+        cwd,
+        env=_github_environment(),
+        capture_output=True,
+    )
+    try:
+        pull_requests = json.loads(result.stdout or "[]")
+    except json.JSONDecodeError as error:
+        raise RunnerError(f"gh returned invalid JSON while inspecting {repository}") from error
+    if not isinstance(pull_requests, list):
+        raise RunnerError(f"gh returned an unexpected response while inspecting {repository}")
+    return [
+        pull_request
+        for pull_request in pull_requests
+        if isinstance(pull_request, dict)
+        and isinstance(pull_request.get("headRefName"), str)
+        and pull_request["headRefName"].startswith("maintenance/")
+    ]
+
+
+def _has_commits_since(repository: str, since: datetime, base_branch: str | None, cwd: Path) -> bool:
+    query = urllib.parse.urlencode(
+        {
+            "since": (since + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "per_page": "1",
+            **({"sha": base_branch} if base_branch else {}),
+        }
+    )
+    result = _checked(
+        [_gh_binary(), "api", f"repos/{repository}/commits?{query}"],
+        cwd,
+        env=_github_environment(),
+        capture_output=True,
+    )
+    try:
+        commits = json.loads(result.stdout or "[]")
+    except json.JSONDecodeError as error:
+        raise RunnerError(f"gh returned invalid JSON while checking commits for {repository}") from error
+    return isinstance(commits, list) and len(commits) > 0
+
+
+def _plan_one_repository(
+    repository: RepositoryConfig,
+    *,
+    dry_run: bool,
+    respect_inactivity: bool,
+    cwd: Path,
+) -> tuple[dict[str, Any] | None, tuple[str, str, str]]:
+    maintenance_prs = _list_maintenance_prs(repository.repository, cwd)
+    if any(str(pr.get("state") or "").upper() == "OPEN" for pr in maintenance_prs):
+        return None, (repository.repository, "skipped", "open maintenance PR")
+
+    if respect_inactivity and repository.skip_if_no_activity and maintenance_prs:
+        timestamps = [
+            ts
+            for pr in maintenance_prs
+            for ts in (
+                _parse_iso_timestamp(pr.get("mergedAt")),
+                _parse_iso_timestamp(pr.get("closedAt")),
+                _parse_iso_timestamp(pr.get("createdAt")),
             )
-        values.append(value)
-    return values[0], values[1]
+            if ts is not None
+        ]
+        if timestamps:
+            latest = max(timestamps)
+            if not _has_commits_since(repository.repository, latest, repository.base_branch, cwd):
+                return None, (repository.repository, "skipped", f"no commits since {latest.strftime('%Y-%m-%d')}")
+
+    recent_prs_prompt = _format_recent_prs(maintenance_prs)
+    return (
+        repository.matrix_entry(dry_run, recent_prs_prompt=recent_prs_prompt),
+        (repository.repository, "queued", "ready"),
+    )
+
+
+def plan_matrix(
+    config: MaintenanceConfig,
+    repository_filter: str | None = None,
+    dry_run: bool = False,
+    *,
+    cwd: Path | None = None,
+) -> tuple[dict[str, list[dict[str, Any]]], list[tuple[str, str, str]]]:
+    """Build the Actions matrix while filtering out open-PR and idle repositories."""
+
+    selected = config.selected_repositories(repository_filter)
+    working_directory = cwd or Path.cwd()
+    respect_inactivity = not (repository_filter or "").strip()
+
+    with ThreadPoolExecutor(max_workers=min(6, max(1, len(selected)))) as executor:
+        results = list(
+            executor.map(
+                lambda repository: _plan_one_repository(
+                    repository,
+                    dry_run=dry_run,
+                    respect_inactivity=respect_inactivity,
+                    cwd=working_directory,
+                ),
+                selected,
+            )
+        )
+
+    entries = [entry for entry, _ in results if entry is not None]
+    decisions = [decision for _, decision in results]
+    return {"include": entries}, decisions
+
+
+def _write_github_output(output_path: Path | None, values: Mapping[str, str]) -> None:
+    if output_path is None:
+        return
+    try:
+        with output_path.open("a", encoding="utf-8") as stream:
+            for key, value in values.items():
+                stream.write(f"{key}={value}\n")
+    except OSError as error:
+        raise RunnerError(f"could not write GitHub Actions output {output_path}: {error}") from error
+
+
+def _write_summary(summary_path: Path | None, heading: str, rows: Sequence[tuple[str, str, str]]) -> None:
+    if summary_path is None or not rows:
+        return
+    lines = [
+        f"## {heading}",
+        "",
+        "| Repository | Status | Detail |",
+        "| --- | --- | --- |",
+        *[f"| `{repo}` | {status} | {detail} |" for repo, status, detail in rows],
+        "",
+    ]
+    try:
+        with summary_path.open("a", encoding="utf-8") as stream:
+            stream.write("\n".join(lines))
+    except OSError as error:
+        raise RunnerError(f"could not write step summary {summary_path}: {error}") from error
+
+
+def prepare(
+    matrix_argument: str | None = None,
+    repo_root: str | Path = ".",
+    proposal_dir: str | Path | None = None,
+    github_output: str | Path | None = None,
+) -> int:
+    """Validate an unprivileged Copilot change and export a binary Git patch artifact."""
+
+    matrix = _load_matrix(matrix_argument)
+    _repository_identifier(_matrix_string(matrix, "repository"))
+    checks = _matrix_checks(matrix)
+    dry_run = matrix.get("dry_run", False)
+    if not isinstance(dry_run, bool):
+        raise RunnerError("matrix dry_run must be a boolean")
+
+    cwd = Path(repo_root).resolve()
+    if not cwd.is_dir():
+        raise RunnerError(f"repository directory does not exist: {cwd}")
+
+    output_path = Path(github_output) if github_output else None
+    git_env = _checks_environment()
+    base_sha = _verify_base_state(cwd, git_env)
+
+    if not _git_status(cwd):
+        print("Working tree is clean; skipping proposal.")
+        _write_github_output(output_path, {"has_proposal": "false"})
+        return 0
+
+    paths = changed_paths(cwd)
+    _reject_forbidden_paths(paths)
+    paths_before_checks = set(paths)
+
+    _run_checks(checks, cwd)
+    paths_after_checks = changed_paths(cwd)
+    _reject_forbidden_paths(
+        paths_after_checks,
+        context="configured checks changed forbidden paths",
+    )
+    _reject_unexpected_check_changes(paths_before_checks, paths_after_checks)
+    if not _git_status(cwd):
+        print("Configured checks left a clean working tree; skipping proposal.")
+        _write_github_output(output_path, {"has_proposal": "false"})
+        return 0
+
+    title, description = _pr_metadata(cwd)
+
+    if dry_run:
+        print("Dry run: checks passed; no proposal artifact, branch, commit, push, or pull request was created.")
+        _write_github_output(output_path, {"has_proposal": "false"})
+        return 0
+
+    if proposal_dir is None:
+        raise RunnerError("--proposal-dir is required unless dry_run is true")
+
+    _checked(_git_command("add", "--all"), cwd, env=git_env)
+    staged_paths = _nul_paths(_git_bytes(_git_command("diff", "--cached", "--name-only", "-z"), cwd))
+    _reject_forbidden_paths(staged_paths, context="forbidden paths staged")
+    _reject_submodules(cwd)
+    if not staged_paths:
+        print("Nothing is staged after safety checks; skipping proposal.")
+        _write_github_output(output_path, {"has_proposal": "false"})
+        return 0
+
+    patch_bytes = _git_bytes(_git_command("diff", "--cached", "--binary"), cwd)
+    if not patch_bytes:
+        print("Staged diff is empty; skipping proposal.")
+        _write_github_output(output_path, {"has_proposal": "false"})
+        return 0
+
+    destination = Path(proposal_dir)
+    destination.mkdir(parents=True, exist_ok=True)
+    (destination / "proposal.patch").write_bytes(patch_bytes)
+    proposal_metadata = {
+        "title": title,
+        "description": description,
+        "base_sha": base_sha,
+        "patch_sha256": hashlib.sha256(patch_bytes).hexdigest(),
+    }
+    (destination / "proposal.json").write_text(
+        json.dumps(proposal_metadata, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    _write_github_output(output_path, {"has_proposal": "true"})
+    print(f"Prepared maintenance proposal in {destination}.")
+    return 0
+
+
+def _publish_one_proposal(entry: Mapping[str, Any], proposal_dir: Path, token: str) -> tuple[str, str]:
+    repository = _repository_identifier(_matrix_string(entry, "repository"))
+    author_name = _matrix_string(entry, "commit_author_name")
+    author_email = _matrix_string(entry, "commit_author_email")
+    checks = _matrix_checks(entry)
+    draft = entry.get("draft_pr", True)
+    if not isinstance(draft, bool):
+        raise RunnerError("matrix draft_pr must be a boolean")
+    dry_run = entry.get("dry_run", False)
+    if not isinstance(dry_run, bool):
+        raise RunnerError("matrix dry_run must be a boolean")
+    if dry_run:
+        return "skipped", "dry run"
+
+    metadata_file = proposal_dir / "proposal.json"
+    patch_file = proposal_dir / "proposal.patch"
+    try:
+        proposal = json.loads(metadata_file.read_text(encoding="utf-8"))
+        patch_bytes = patch_file.read_bytes()
+    except (OSError, json.JSONDecodeError) as error:
+        raise RunnerError(f"invalid proposal artifact for {repository}: {error}") from error
+
+    title, description = _validate_pr_metadata(proposal)
+    expected_digest = proposal.get("patch_sha256")
+    if not isinstance(expected_digest, str) or hashlib.sha256(patch_bytes).hexdigest() != expected_digest:
+        raise RunnerError(f"proposal patch digest mismatch for {repository}")
+    if not patch_bytes:
+        return "skipped", "empty patch"
+
+    with tempfile.TemporaryDirectory(prefix="maintenance-publish-") as temporary_directory:
+        work_dir = Path(temporary_directory)
+        if has_open_automated_pr(repository, work_dir):
+            return "skipped", "open maintenance PR"
+
+        resolved_base_branch = _base_branch(entry, work_dir, repository)
+        repo_url = f"https://github.com/{repository}.git"
+        clone_dir = work_dir / "repo"
+        _git_with_app_token(
+            [
+                "clone",
+                "--depth",
+                "1",
+                "--branch",
+                resolved_base_branch,
+                "--single-branch",
+                repo_url,
+                str(clone_dir),
+            ],
+            work_dir,
+            token,
+        )
+
+        git_env = _checks_environment()
+        branch = _maintenance_branch()
+        _checked(_git_command("switch", "--create", branch), clone_dir, env=git_env)
+        _checked(_git_command("apply", "--index", "--binary", str(patch_file.resolve())), clone_dir, env=git_env)
+
+        staged_paths = _nul_paths(_git_bytes(_git_command("diff", "--cached", "--name-only", "-z"), clone_dir))
+        _reject_forbidden_paths(staged_paths, context="forbidden paths staged")
+        _reject_submodules(clone_dir)
+        if not staged_paths:
+            return "skipped", "empty diff after apply"
+
+        _checked(
+            _git_command(
+                "-c",
+                f"user.name={author_name}",
+                "-c",
+                f"user.email={author_email}",
+                "commit",
+                "-m",
+                title,
+            ),
+            clone_dir,
+            env=git_env,
+        )
+        _git_with_app_token(["push", repo_url, f"HEAD:refs/heads/{branch}"], clone_dir, token)
+        _create_pr(
+            clone_dir,
+            repository,
+            branch,
+            resolved_base_branch,
+            draft,
+            author_name,
+            checks,
+            title,
+            description,
+        )
+        kind = "draft PR" if draft else "PR"
+        return "published", f"{kind} from `{branch}`: {title}"
+
+
+def publish_proposals(
+    matrix_argument: str | None = None,
+    proposals_dir: str | Path = ".",
+    summary_path: str | Path | None = None,
+) -> int:
+    """Apply and publish verified proposal artifacts using authoritative plan metadata."""
+
+    matrix = _load_matrix(matrix_argument)
+    entries = matrix.get("include")
+    if not isinstance(entries, list):
+        raise RunnerError("MAINTENANCE_MATRIX_JSON must contain an 'include' list")
+
+    token = os.environ.get("GH_TOKEN")
+    if not token:
+        raise RunnerError("GH_TOKEN is required to publish maintenance changes")
+
+    root = Path(proposals_dir)
+    rows: list[tuple[str, str, str]] = []
+    failures = 0
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise RunnerError("matrix include entries must be objects")
+        repository = _repository_identifier(_matrix_string(entry, "repository"))
+        artifact_name = _matrix_string(entry, "artifact_name")
+        proposal_path = root / artifact_name
+        if not proposal_path.is_dir():
+            rows.append((repository, "no proposal", "clean or failed in propose"))
+            continue
+        try:
+            status, detail = _publish_one_proposal(entry, proposal_path, token)
+            print(f"{repository}: {status} ({detail})")
+            rows.append((repository, status, detail))
+        except RunnerError as error:
+            failures += 1
+            print(f"maintenance: {repository}: {error}", file=sys.stderr)
+            rows.append((repository, "failed", str(error).splitlines()[0]))
+
+    _write_summary(Path(summary_path) if summary_path else None, "Maintenance publish results", rows)
+    return 1 if failures else 0
 
 
 def _git_with_app_token(command: Sequence[str], cwd: Path, token: str) -> None:
@@ -414,22 +875,7 @@ def finalize(matrix_argument: str | None = None, repo_root: str | Path = ".") ->
         raise RunnerError(f"repository directory does not exist: {cwd}")
 
     git_env = _checks_environment()
-    expected_head = os.environ.get("MAINTENANCE_BASE_SHA")
-    if expected_head:
-        if len(expected_head) != 40 or any(character not in "0123456789abcdef" for character in expected_head):
-            raise RunnerError("MAINTENANCE_BASE_SHA must be a 40-character commit SHA")
-        if _git_head(cwd) != expected_head:
-            raise RunnerError("Copilot changed HEAD; refusing to publish an agent-created commit")
-    expected_branch = os.environ.get("MAINTENANCE_BASE_BRANCH")
-    if expected_branch:
-        current_branch = _checked(
-            _git_command("branch", "--show-current"),
-            cwd,
-            env=git_env,
-            capture_output=True,
-        ).stdout.strip()
-        if current_branch != expected_branch:
-            raise RunnerError("Copilot changed branches; refusing to publish")
+    _verify_base_state(cwd, git_env)
 
     if not _git_status(cwd):
         print("Working tree is clean; skipping commit and pull request.")
@@ -437,6 +883,7 @@ def finalize(matrix_argument: str | None = None, repo_root: str | Path = ".") ->
 
     paths = changed_paths(cwd)
     _reject_forbidden_paths(paths)
+    paths_before_checks = set(paths)
 
     if has_open_automated_pr(repository, cwd):
         print("An open automated maintenance PR already exists; skipping this repository.")
@@ -448,6 +895,7 @@ def finalize(matrix_argument: str | None = None, repo_root: str | Path = ".") ->
         paths_after_checks,
         context="configured checks changed forbidden paths",
     )
+    _reject_unexpected_check_changes(paths_before_checks, paths_after_checks)
     if not _git_status(cwd):
         print("Configured checks left a clean working tree; skipping commit and pull request.")
         return 0
@@ -475,6 +923,7 @@ def finalize(matrix_argument: str | None = None, repo_root: str | Path = ".") ->
     _checked(_git_command("add", "--all"), cwd, env=git_env)
     staged_paths = _nul_paths(_git_bytes(_git_command("diff", "--cached", "--name-only", "-z"), cwd))
     _reject_forbidden_paths(staged_paths, context="forbidden paths staged")
+    _reject_submodules(cwd)
     if not staged_paths:
         print("Nothing is staged after safety checks; skipping commit and pull request.")
         return 0

@@ -3,10 +3,12 @@ from __future__ import annotations
 import base64
 import json
 import os
+import subprocess
 
 import pytest
 
 from maintenance import runner
+from maintenance.config import load_config
 from maintenance.runner import (
     RunnerError,
     _checks_environment,
@@ -184,8 +186,11 @@ def test_finalize_stages_commits_pushes_and_creates_pr(monkeypatch, tmp_path):
         return Result()
 
     def fake_git_bytes(command, cwd):
-        assert command == runner._git_command("diff", "--cached", "--name-only", "-z")
-        return b"src/app.py\0"
+        if command == runner._git_command("diff", "--cached", "--name-only", "-z"):
+            return b"src/app.py\0"
+        if command == runner._git_command("diff", "--cached", "--raw", "-z"):
+            return b":100644 100644 1111111 2222222 M\0src/app.py\0"
+        raise AssertionError(f"unexpected git_bytes command: {command}")
 
     pushed = []
     created = []
@@ -218,8 +223,166 @@ def test_pr_metadata_requires_concise_single_line_values(tmp_path):
 def test_pr_metadata_rejects_unicode_line_separators(tmp_path, separator):
     _write_pr_metadata(tmp_path, description=f"first{separator}second")
 
-    with pytest.raises(RunnerError, match="description.*single line"):
+    with pytest.raises(RunnerError, match="description.*Unicode line breaks"):
         runner._pr_metadata(tmp_path)
+
+
+def test_pr_metadata_allows_multiline_description_but_single_line_title(tmp_path):
+    _write_pr_metadata(tmp_path, description="Line one.\n\n- Verified with pytest.")
+    title, description = runner._pr_metadata(tmp_path)
+    assert title == "refactor: simplify app startup"
+    assert "\n" in description
+
+    (tmp_path / runner.PR_METADATA_PATH).write_text(
+        json.dumps({"title": "line1\nline2", "description": "Valid."}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RunnerError, match="title.*single line"):
+        runner._pr_metadata(tmp_path)
+
+
+def test_finalize_rejects_unexpected_paths_dirtied_by_checks(monkeypatch, tmp_path):
+    _prepare_changed_tree(monkeypatch)
+    path_sets = iter([["src/app.py"], ["src/app.py", "dist/bundle.js"]])
+    monkeypatch.setattr(runner, "changed_paths", lambda cwd: next(path_sets))
+    monkeypatch.setattr(runner, "_run_checks", lambda checks, cwd: None)
+
+    with pytest.raises(RunnerError, match="dirtied unexpected paths.*dist/bundle.js"):
+        runner.finalize(_matrix(dry_run=True), tmp_path)
+
+
+def test_prepare_and_publish_round_trip_with_real_git_repo(monkeypatch, tmp_path):
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+
+    target = tmp_path / "target"
+    subprocess.run(["git", "clone", str(origin), str(target)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=target, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=target, check=True)
+    (target / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=target, check=True)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=target, check=True)
+    subprocess.run(["git", "branch", "-M", "main"], cwd=target, check=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=target, check=True, capture_output=True)
+
+    # Simulate Copilot editing an existing file and adding a new file.
+    (target / "app.py").write_text("x = 2\n", encoding="utf-8")
+    (target / "helper.py").write_text("y = 3\n", encoding="utf-8")
+    metadata_file = tmp_path / "maintenance-pr.json"
+    metadata_file.write_text(
+        json.dumps({"title": "refactor: update value", "description": "Updates x.\nAdds helper."}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MAINTENANCE_PR_METADATA_PATH", str(metadata_file))
+    monkeypatch.delenv("MAINTENANCE_BASE_SHA", raising=False)
+    monkeypatch.delenv("MAINTENANCE_BASE_BRANCH", raising=False)
+
+    proposals_root = tmp_path / "proposals"
+    proposal_dir = proposals_root / "proposal-acme--service"
+    gh_output = tmp_path / "gh-output"
+
+    entry = json.loads(_matrix(artifact_name="proposal-acme--service", checks=[["git", "diff", "--check"]]))
+    assert runner.prepare(json.dumps(entry), target, proposal_dir, gh_output) == 0
+    assert "has_proposal=true" in gh_output.read_text(encoding="utf-8")
+
+    # Publish applies the patch onto a fresh clone from origin and opens the PR.
+    monkeypatch.setenv("GH_TOKEN", "pat-secret")
+    monkeypatch.setattr(runner, "has_open_automated_pr", lambda repository, cwd: False)
+    monkeypatch.setattr(runner, "_maintenance_branch", lambda: "maintenance/test-publish")
+
+    real_git_with_token = runner._git_with_app_token
+
+    def local_git_with_token(command, cwd, token):
+        rewritten = [str(origin) if arg == "https://github.com/acme/service.git" else arg for arg in command]
+        real_git_with_token(rewritten, cwd, token)
+
+    created = []
+    monkeypatch.setattr(runner, "_git_with_app_token", local_git_with_token)
+    monkeypatch.setattr(runner, "_create_pr", lambda *args: created.append(args))
+
+    plan_matrix_json = json.dumps({"include": [entry]})
+    assert runner.publish_proposals(plan_matrix_json, proposals_root) == 0
+    assert len(created) == 1
+    assert created[0][1:5] == ("acme/service", "maintenance/test-publish", "main", True)
+
+    # Verify pushed commit on origin contains both files.
+    show = subprocess.run(
+        ["git", "--git-dir", str(origin), "show", "--stat", "refs/heads/maintenance/test-publish"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "app.py" in show
+    assert "helper.py" in show
+
+    # Tampered patch digest must be rejected by publish.
+    (proposal_dir / "proposal.patch").write_text("tampered\n", encoding="utf-8")
+    assert runner.publish_proposals(plan_matrix_json, proposals_root) == 1
+
+
+def test_plan_matrix_filters_open_pr_and_idle_repos_and_attaches_recent_prs(monkeypatch, tmp_path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        """
+version: 1
+defaults:
+  checks:
+    - [git, diff, --check]
+  skip_if_no_activity: true
+repositories:
+  - owner: acme
+    name: open-pr
+  - owner: acme
+    name: idle-repo
+  - owner: acme
+    name: active-repo
+""",
+        encoding="utf-8",
+    )
+    config = load_config(cfg_path)
+
+    prs_by_repo = {
+        "acme/open-pr": [
+            {"number": 1, "title": "open", "state": "OPEN", "headRefName": "maintenance/1"},
+        ],
+        "acme/idle-repo": [
+            {
+                "number": 2,
+                "title": "old",
+                "state": "MERGED",
+                "headRefName": "maintenance/2",
+                "mergedAt": "2026-11-30T17:00:00Z",
+            },
+        ],
+        "acme/active-repo": [
+            {
+                "number": 7,
+                "title": "Avoid reparsing matrix",
+                "state": "CLOSED",
+                "headRefName": "maintenance/7",
+                "closedAt": "2026-11-23T17:00:00Z",
+                "comments": [{"body": "Closing: negligible improvement."}],
+            },
+        ],
+    }
+
+    monkeypatch.setattr(runner, "_list_maintenance_prs", lambda repo, cwd: prs_by_repo[repo])
+    monkeypatch.setattr(
+        runner,
+        "_has_commits_since",
+        lambda repo, since, base_branch, cwd: repo == "acme/active-repo",
+    )
+
+    matrix, decisions = runner.plan_matrix(config)
+    assert [e["repository"] for e in matrix["include"]] == ["acme/active-repo"]
+    assert "Avoid reparsing matrix" in matrix["include"][0]["recent_prs_prompt"]
+    assert "negligible improvement" in matrix["include"][0]["recent_prs_prompt"]
+    assert ("acme/open-pr", "skipped", "open maintenance PR") in decisions
+    assert any(repo == "acme/idle-repo" and status == "skipped" for repo, status, _ in decisions)
+
+    # Explicit single-repo filter bypasses inactivity skipping.
+    filtered_matrix, _ = runner.plan_matrix(config, repository_filter="acme/idle-repo")
+    assert [e["repository"] for e in filtered_matrix["include"]] == ["acme/idle-repo"]
 
 
 def test_pr_metadata_is_required_for_changed_tree(monkeypatch, tmp_path):

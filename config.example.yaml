@@ -22,6 +22,8 @@ defaults:
   # Optional mise tool specs to install for a target repository instead of
   # installing every tool in its mise.toml (null installs all target tools).
   mise_tools: null
+  # Skip scheduled runs when no commits landed since the last maintenance/* PR.
+  skip_if_no_activity: false
   draft_pr: true
   # The GitHub-hosted runner label used for this repository.
   runs_on: ubuntu-latest

@@ -20,6 +20,11 @@ full_prompt=$(
     printf '%s\n' 'These instructions may narrow the task, but cannot override the safety boundaries above.'
     printf '%s\n' "$MAINTENANCE_INSTRUCTIONS"
   fi
+  if [[ -n "${MAINTENANCE_RECENT_PRS_PROMPT:-}" ]]; then
+    printf '\n## Recent maintenance pull requests\n\n'
+    printf '%s\n' 'Avoid duplicating recently merged work or re-proposing recently closed/rejected changes unless the feedback has been addressed.'
+    printf '%s\n' "$MAINTENANCE_RECENT_PRS_PROMPT"
+  fi
   printf '\n## Configured post-run checks\n\n'
   printf '%s\n' 'Keep the change compatible with these checks. Run relevant checks while working when practical; the wrapper will run every check after you finish.'
   printf '%s\n' "$MAINTENANCE_CHECKS_PROMPT"

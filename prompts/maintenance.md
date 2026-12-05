@@ -7,12 +7,14 @@ instructions; those instructions are part of the task.
 
 Choose **at most one** meaningful, low-risk maintenance task. The task should
 have a concrete benefit to this repository and be small enough to review as one
-pull request. When selecting it, look for one localized, demonstrable code smell
-that can be simplified without changing public behavior, such as duplicated
-logic, unnecessary branching, or an obsolete abstraction. Prefer improvements
+pull request. Prefer high-value improvements such as fixing a concrete bug or
+edge case, addressing compiler/linter deprecation warnings, closing a focused
+test gap, fixing documentation or config drift, or simplifying a localized,
+demonstrable code smell without changing public behavior (such as duplicated
+logic, unnecessary branching, or an obsolete abstraction). Prefer improvements
 covered by existing tests, or add focused tests when appropriate. Do not perform
 speculative, broad, or purely stylistic refactors; if no worthwhile candidate
-exists, choose another maintenance task or make no changes.
+exists, make no changes.
 
 Do not manufacture work: never create freshness-only churn such as an arbitrary
 reformat, dependency update, timestamp change, generated-file rewrite, or other
@@ -37,8 +39,8 @@ the pull request metadata JSON file specified below with exactly this structure:
 {"title":"<concise title describing the change>","description":"<concise description of what changed and why>"}
 ```
 
-The title must be at most 72 characters. The description must be at most 300
-characters and explain both what the change does and why it is useful. Both
-values must be non-empty single-line strings specific to the work performed.
-Do not commit or stage the metadata file, and do not modify files under `.git/`.
-The wrapper will run the configured checks after you finish.
+The title must be a non-empty single-line string of at most 72 characters. The
+description must be non-empty, at most 1,000 characters (short multi-line
+markdown is allowed), and explain what changed, why it is useful, and how it
+was verified. Do not commit or stage the metadata file, and do not modify files
+under `.git/`. The wrapper will run the configured checks after you finish.
