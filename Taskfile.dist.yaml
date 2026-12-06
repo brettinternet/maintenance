@@ -1,0 +1,44 @@
+---
+# yaml-language-server: $schema=https://taskfile.dev/schema.json
+version: "3"
+
+tasks:
+  default:
+    silent: true
+    cmd: task -l
+
+  init:
+    desc: Install pinned tools, Python environment, and Git hooks
+    aliases: [setup]
+    cmds:
+      - mise trust -q
+      - mise install -q
+      - mise exec uv -- uv sync --frozen
+      - mise exec lefthook -- lefthook install
+
+  check:staged:
+    desc: Run fast pre-commit checks scoped to staged files
+    aliases: [check-staged]
+    cmd: mise exec lefthook -- lefthook run pre-commit
+
+  security:
+    desc: Scan Git history for leaked secrets
+    cmd: mise exec betterleaks -- betterleaks git --redact --verbose --no-banner
+
+  check:
+    desc: Run Python, shell, and workflow lint checks
+    cmds:
+      - mise exec ruff -- ruff check --select F,B src tests
+      - mise exec shellcheck -- shellcheck scripts/*.sh scripts/check-commit-message
+      - mise exec actionlint -- actionlint
+
+  test:
+    desc: Run pytest suite
+    cmd: mise exec uv -- uv run pytest -q
+
+  ci:
+    desc: Full local and CI gate
+    cmds:
+      - task: security
+      - task: check
+      - task: test
