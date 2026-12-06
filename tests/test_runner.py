@@ -385,6 +385,11 @@ repositories:
     assert [e["repository"] for e in filtered_matrix["include"]] == ["acme/idle-repo"]
 
 
+def test_parse_iso_timestamp_ignores_timestamps_without_timezone():
+    assert runner._parse_iso_timestamp("2026-12-01T00:00:00") is None
+    assert runner._parse_iso_timestamp("2026-12-01T00:00:00Z").isoformat() == "2026-12-01T00:00:00+00:00"
+
+
 def test_pr_metadata_is_required_for_changed_tree(monkeypatch, tmp_path):
     _prepare_changed_tree(monkeypatch)
     monkeypatch.setattr(runner, "_run_checks", lambda checks, cwd: None)
