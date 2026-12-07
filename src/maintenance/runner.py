@@ -392,6 +392,8 @@ def _parse_iso_timestamp(value: Any) -> datetime | None:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
+    if parsed.utcoffset() is None:
+        return None
     return parsed.astimezone(UTC)
 
 
