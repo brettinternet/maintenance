@@ -173,12 +173,19 @@ repositories:
       - [task, check]
       - [task, test]
   - owner: *repository_owner
-    name: slack-desk-bot
+    name: work-agent
     checks:
       - [git, diff, --check]
       - [bun, install, --frozen-lockfile]
       - [mise, exec, task, --, task, check]
       - [mise, exec, task, --, task, test]
+  - owner: *repository_owner
+    name: agent
+    mise_tools: [betterleaks, biome, bun, prettier, shellcheck, task]
+    checks:
+      - [git, diff, --check]
+      - [bun, install, --frozen-lockfile]
+      - [task, ci]
   - owner: *repository_owner
     name: homebrew-tap
     runs_on: macos-15
