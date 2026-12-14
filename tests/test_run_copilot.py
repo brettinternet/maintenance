@@ -25,6 +25,7 @@ def test_run_copilot_injects_instructions_and_checks(tmp_path):
     environment.update(
         {
             "CAPTURED_ARGUMENTS": str(captured_arguments),
+            "MAINTENANCE_COPILOT_BIN": str(fake_copilot),
             "GITHUB_TOKEN": "workflow-token",
             "MAINTENANCE_MODEL": "auto",
             "MAINTENANCE_INSTRUCTIONS": "Prefer accessibility fixes.",
@@ -34,6 +35,7 @@ def test_run_copilot_injects_instructions_and_checks(tmp_path):
             "PATH": f"{tmp_path}{os.pathsep}{environment['PATH']}",
         }
     )
+    environment.pop("MAINTENANCE_COPILOT_NODE", None)
 
     subprocess.run(
         ["bash", "scripts/run-copilot.sh", str(prompt_file)],
