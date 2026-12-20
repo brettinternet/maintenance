@@ -683,6 +683,14 @@ def _publish_one_proposal(entry: Mapping[str, Any], proposal_dir: Path, token: s
         raise RunnerError(f"invalid proposal artifact for {repository}: {error}") from error
 
     title, description = _validate_pr_metadata(proposal)
+    expected_base_sha = proposal.get("base_sha")
+    if expected_base_sha not in (None, ""):
+        if (
+            not isinstance(expected_base_sha, str)
+            or len(expected_base_sha) != 40
+            or any(character not in "0123456789abcdef" for character in expected_base_sha)
+        ):
+            raise RunnerError(f"proposal base SHA is invalid for {repository}")
     expected_digest = proposal.get("patch_sha256")
     if not isinstance(expected_digest, str) or hashlib.sha256(patch_bytes).hexdigest() != expected_digest:
         raise RunnerError(f"proposal patch digest mismatch for {repository}")
@@ -711,6 +719,14 @@ def _publish_one_proposal(entry: Mapping[str, Any], proposal_dir: Path, token: s
             work_dir,
             token,
         )
+
+        if expected_base_sha:
+            clone_head = _git_head(clone_dir)
+            if clone_head != expected_base_sha:
+                raise RunnerError(
+                    f"proposal base SHA mismatch for {repository}: "
+                    f"expected {expected_base_sha}, found {clone_head}"
+                )
 
         git_env = _checks_environment()
         branch = _maintenance_branch()
