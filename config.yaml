@@ -184,7 +184,17 @@ repositories:
     mise_tools: [betterleaks, biome, bun, prettier, shellcheck, task]
     checks:
       - [git, diff, --check]
+      - [bash, -euo, pipefail, -c, "if [ ! -d ../unharness ]; then git clone --depth 1 https://github.com/brettinternet/unharness.git ../unharness; fi && (cd ../unharness && bun install --frozen-lockfile)"]
       - [bun, install, --frozen-lockfile]
+      - [task, ci]
+  - owner: *repository_owner
+    name: unharness
+    mise_tools: [backlog, betterleaks, biome, bun, prettier, shellcheck, task, varlock]
+    checks:
+      - [git, diff, --check]
+      - [task, setup:deps]
+      - [task, setup:env:init]
+      - [bunx, playwright, install, --with-deps, chromium]
       - [task, ci]
   - owner: *repository_owner
     name: homebrew-tap
