@@ -274,7 +274,13 @@ def test_prepare_and_publish_round_trip_with_real_git_repo(monkeypatch, tmp_path
         encoding="utf-8",
     )
     monkeypatch.setenv("MAINTENANCE_PR_METADATA_PATH", str(metadata_file))
-    monkeypatch.delenv("MAINTENANCE_BASE_SHA", raising=False)
+    base_sha = subprocess.run(
+        ["git", "-C", str(target), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    monkeypatch.setenv("MAINTENANCE_BASE_SHA", base_sha)
     monkeypatch.delenv("MAINTENANCE_BASE_BRANCH", raising=False)
 
     proposals_root = tmp_path / "proposals"
@@ -315,7 +321,15 @@ def test_prepare_and_publish_round_trip_with_real_git_repo(monkeypatch, tmp_path
     assert "app.py" in show
     assert "helper.py" in show
 
+    # A proposal generated for a different base revision must not be published.
+    proposal_metadata = json.loads((proposal_dir / "proposal.json").read_text(encoding="utf-8"))
+    proposal_metadata["base_sha"] = "0" * 40
+    (proposal_dir / "proposal.json").write_text(json.dumps(proposal_metadata), encoding="utf-8")
+    assert runner.publish_proposals(plan_matrix_json, proposals_root) == 1
+
     # Tampered patch digest must be rejected by publish.
+    proposal_metadata["base_sha"] = base_sha
+    (proposal_dir / "proposal.json").write_text(json.dumps(proposal_metadata), encoding="utf-8")
     (proposal_dir / "proposal.patch").write_text("tampered\n", encoding="utf-8")
     assert runner.publish_proposals(plan_matrix_json, proposals_root) == 1
 
