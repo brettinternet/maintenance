@@ -110,4 +110,4 @@ Only configure trusted repositories—their instructions run inside the agent se
 
 ## Local review automation
 
-`noon.yaml` schedules a Monday 10:00 AM Herdr `reviewer` agent that evaluates open `maintenance/*` PRs: merges safe ready PRs, closes unhelpful ones, leaves drafts untouched for human review, and escalates unresolved blockers via Tell (`tell.yaml`).
+`noon.yaml` schedules a Monday 10:00 AM Herdr `reviewer` agent that evaluates all open `maintenance/*` PRs (including drafts): fixes issues, marks safe drafts ready and merges them, closes unhelpful ones instead of leaving drafts behind, and escalates unresolved blockers via Tell (`tell.yaml`).
