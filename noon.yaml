@@ -25,7 +25,8 @@ jobs:
           'Review all PRs created by this project. Fix any issues that need addressing,
         then merge changes that are good and safe to merge. Close PRs that are not
         worthwhile changes rather than merging them. Leave draft pull requests as
-        drafts for human review; do not mark them ready or merge them.
+        drafts for human review; do not mark them ready or merge them. Only use
+        worktrees when working in local repos.
 
         Use Tell MCP only to escalate unresolved problems or blockers that require
         user attention or action and cannot be resolved safely within this run.
