@@ -247,3 +247,10 @@ repositories:
       - [sudo, apt-get, update]
       - [sudo, apt-get, install, --yes, openscad]
       - [mise, exec, task, --, task, render]
+  - owner: *repository_owner
+    name: paint
+    mise_tools: [betterleaks, biome, bun, node, prettier, shellcheck, task]
+    checks:
+      - [git, diff, --check]
+      - [bun, install, --frozen-lockfile, --ignore-scripts]
+      - [task, ci]
