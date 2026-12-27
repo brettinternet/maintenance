@@ -182,7 +182,8 @@ def _branch(value: Any, location: str) -> str | None:
     if len(candidate) > 255:
         raise ConfigError(f"{location} is too long")
     if (
-        candidate.startswith("/")
+        candidate == "HEAD"
+        or candidate.startswith("/")
         or candidate.endswith("/")
         or candidate.startswith(".")
         or candidate.endswith(".")
@@ -192,7 +193,7 @@ def _branch(value: Any, location: str) -> str | None:
         or "@{" in candidate
         or any(character in " ~^:?*[\\" for character in candidate)
         or any(
-            segment.startswith((".", "-")) or segment.endswith(".lock")
+            segment.startswith((".", "-")) or segment.endswith((".", ".lock"))
             for segment in candidate.split("/")
         )
     ):
