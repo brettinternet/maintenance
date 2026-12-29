@@ -193,7 +193,7 @@ def _branch(value: Any, location: str) -> str | None:
         or "@{" in candidate
         or any(character in " ~^:?*[\\" for character in candidate)
         or any(
-            segment.startswith((".", "-")) or segment.endswith((".", ".lock"))
+            segment.startswith((".", "-")) or segment.endswith(".lock")
             for segment in candidate.split("/")
         )
     ):
